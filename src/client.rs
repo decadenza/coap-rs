@@ -1309,6 +1309,81 @@ pub struct BlockState {
     expected_block_num: Option<u16>,
 }
 
+/// Tracks notifications order as defined by the CoAP protocol.
+///
+/// A notification can be ordered using the observe value included in the CoAP message,
+/// and the client-local timestamp of when the notification was received.
+///
+/// See https://datatracker.ietf.org/doc/html/rfc7641#section-3.4
+///
+/// # Examples
+/// ```
+/// use coap_lite::Packet;
+/// use coap::client::ObserveNotificationTracker;
+///
+/// let mut sequencer = ObserveNotificationTracker::new();
+/// let mut incoming_packet = coap_lite::Packet::new();
+/// incoming_packet.set_observe_value(42);
+/// assert!(sequencer.accept_if_newer(&incoming_packet)); // First incoming packet. Returns true.
+/// incoming_packet.set_observe_value(0); // Going backwards.
+/// assert!(!sequencer.accept_if_newer(&incoming_packet)); // Returns false.
+/// ```
+pub struct ObserveNotificationTracker {
+    /// Last observed packet number and timestamp, if any.
+    last: Option<(u32, tokio::time::Instant)>,
+}
+
+impl ObserveNotificationTracker {
+    /// Creates a new empty [ObserveNotificationTracker].
+    pub fn new() -> Self {
+        Self { last: None }
+    }
+
+    /// Updates the last observed packet number and timestamp.
+    fn update(&mut self, packet_num: u32, timestamp: tokio::time::Instant) {
+        self.last = Some((packet_num, timestamp));
+    }
+
+    /// Determines if the given observe value follows the previous packet,
+    /// according to the CoAP protocol.
+    ///
+    /// If it is newer, the sequencer will be updated with the new value and timestamp.
+    /// If it is not newer, the sequencer will not be updated.
+    ///
+    /// Returns `true` if the observe value is considered newer, `false` otherwise.
+    pub fn accept_if_newer(&mut self, packet: &coap_lite::Packet) -> bool {
+        let now = tokio::time::Instant::now();
+
+        // Extract the observe value from the incoming packet.
+        // Return false if it is missing or invalid.
+        let new_observe_value = match packet.get_observe_value() {
+            Some(value) => match value {
+                Ok(v) => v,
+                Err(_) => return false,
+            },
+            None => return false,
+        };
+
+        if let Some((prev_value, prev_timestamp)) = self.last {
+            if (prev_value < new_observe_value && prev_value < (1 << 23))
+                || (prev_value > new_observe_value && (prev_value - new_observe_value) > (1 << 23))
+                || (now > (prev_timestamp + Duration::from_secs(128)))
+            {
+                // Packet is newer. Update the sequencer.
+                self.update(new_observe_value, now);
+                true
+            } else {
+                // Packet is not newer. Do not update.
+                false
+            }
+        } else {
+            // First incoming packet. Only update.
+            self.update(new_observe_value, now);
+            true
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
 
@@ -2856,5 +2931,23 @@ mod test {
             "recv() must return an error rather than panicking when a scripted \
              response does not fit the caller's buffer, got: {result:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_observe_sequencer() {
+        let mut sequencer = ObserveNotificationTracker::new();
+        let mut incoming_packet = coap_lite::Packet::new();
+
+        incoming_packet.set_observe_value(100);
+        assert!(sequencer.accept_if_newer(&incoming_packet));
+
+        incoming_packet.set_observe_value(101);
+        assert!(sequencer.accept_if_newer(&incoming_packet)); // Incoming packet is newer than the previous one.
+
+        incoming_packet.set_observe_value(99); // Going backwards (within 128 s).
+        assert!(!sequencer.accept_if_newer(&incoming_packet)); // Packet is not newer.
+
+        tokio::time::advance(Duration::from_secs(129)).await;
+        assert!(sequencer.accept_if_newer(&incoming_packet)); // Now accepted: more than 128s elapsed!
     }
 }
